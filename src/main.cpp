@@ -1,5 +1,12 @@
 #include <M5Unified.h>
 #include <esp32-hal-gpio.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+#include "secrets.h"
+
+#define SENSOR_URL "https://sensor-web.aosy.f5.si/api/sensor/current"
 
 #define P9813_DATA   32
 #define P9813_CLOCK  33
@@ -85,13 +92,24 @@ static const char *color_names[] = {
 static const int NUM_COLORS = sizeof(palette) / sizeof(palette[0]);
 
 static const char *effect_names[] = {
-  "Solid", "Rainbow", "Chaser", "Police",
+  "Solid", "Rainbow", "Chaser", "Police", "CO2",
 };
 static const int NUM_EFFECTS = sizeof(effect_names) / sizeof(effect_names[0]);
 
 static int color_idx = 0;
 static int effect_idx = 0;
 static int anim_frame = 0;
+
+// ─── CO2センサーデータ ─────────────────────────────────────────
+static int co2_level = -1;
+static unsigned long last_fetch_ms = 0;
+static bool sensor_ok = false;
+static unsigned long wifi_connect_start = 0;
+static bool wifi_connecting = false;
+
+// ─── 前方宣言 ──────────────────────────────────────────────────
+
+static void co2_to_color(int co2, uint8_t *r, uint8_t *g, uint8_t *b);
 
 // ─── エフェクト描画 ─────────────────────────────────────────────────
 
@@ -141,6 +159,13 @@ static void render_effect(void) {
         }
       }
       p9813_show(colors);
+      return;
+    }
+
+    case 4: { // CO2
+      uint8_t cr, cg, cb;
+      co2_to_color(co2_level, &cr, &cg, &cb);
+      p9813_fill(cr, cg, cb);
       return;
     }
   }
@@ -197,12 +222,67 @@ static void update_display(void) {
   M5.Lcd.fillScreen(TFT_BLACK);
   M5.Lcd.setCursor(0, 8);
   M5.Lcd.setTextSize(2);
-  M5.Lcd.printf("Color: %s", color_names[color_idx]);
-  M5.Lcd.setCursor(0, 32);
-  M5.Lcd.printf("Effect: %s", effect_names[effect_idx]);
+
+  if (effect_idx == 4) {
+    // CO2 モード
+    if (sensor_ok) {
+      M5.Lcd.printf("CO2: %d ppm", co2_level);
+    } else {
+      M5.Lcd.printf("CO2: -- ppm");
+    }
+    M5.Lcd.setCursor(0, 32);
+    M5.Lcd.printf("Effect: CO2");
+    // CO2 に応じた色見本を表示
+    uint8_t cr, cg, cb;
+    co2_to_color(co2_level, &cr, &cg, &cb);
+    M5.Lcd.fillRect(140, 12, 40, 16, M5.Lcd.color565(cr, cg, cb));
+  } else {
+    M5.Lcd.printf("Color: %s", color_names[color_idx]);
+    M5.Lcd.setCursor(0, 32);
+    M5.Lcd.printf("Effect: %s", effect_names[effect_idx]);
+  }
 
   battery_percent = -1;
   draw_battery();
+}
+
+// ─── CO2→色マッピング ──────────────────────────────────────────
+
+static void co2_to_color(int co2, uint8_t *r, uint8_t *g, uint8_t *b) {
+  if (co2 < 0) { *r = 0; *g = 0; *b = 0; return; } // データなし → OFF
+  // 400～2000ppmを hue 140(青緑)～0(赤) にマッピング
+  uint16_t clamped = (co2 < 400) ? 400 : (co2 > 2000) ? 2000 : co2;
+  uint16_t hue = map(clamped, 400, 2000, 140, 0);
+  // 2000超は赤点滅（アニメーションフレーム利用）
+  if (co2 > 2000 && (anim_frame / 8) % 2 == 0) {
+    hsv2rgb(0, 255, 200, r, g, b);
+  } else {
+    hsv2rgb(hue, 255, 128, r, g, b);
+  }
+}
+
+// ─── センサーデータ取得 ─────────────────────────────────────────
+
+static bool fetch_sensor_data(void) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  HTTPClient http;
+  http.begin(SENSOR_URL);
+  http.setTimeout(5000);
+  http.setConnectTimeout(3000);
+  http.addHeader("Accept", "application/json");
+
+  int code = http.GET();
+  if (code != 200) { http.end(); return false; }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream());
+  http.end();
+  if (err) return false;
+
+  co2_level = doc["co2"] | -1;
+  sensor_ok = (co2_level > 0);
+  return sensor_ok;
 }
 
 // ─── Setup ──────────────────────────────────────────────────────────
@@ -226,6 +306,13 @@ void setup() {
   Serial.begin(115200);
   Serial.println("M5StickC PLUS2 + Chainable RGB LED");
   Serial.println("BtnA=Color  BtnB=Effect");
+
+  // WiFi 接続（非ブロッキング開始）
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifi_connecting = true;
+  wifi_connect_start = millis();
+  Serial.printf("Connecting to WiFi %s ...\n", WIFI_SSID);
 }
 
 // ─── Loop ───────────────────────────────────────────────────────────
@@ -244,6 +331,28 @@ void loop() {
     anim_frame = 0;
     Serial.printf("Effect: %s\n", effect_names[effect_idx]);
     update_display();
+  }
+
+  // WiFi 接続中は5秒でタイムアウト
+  if (wifi_connecting) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifi_connecting = false;
+      Serial.printf("WiFi connected. IP: %s\n", WiFi.localIP().toString().c_str());
+      fetch_sensor_data();
+      update_display();
+    } else if (millis() - wifi_connect_start > 5000) {
+      wifi_connecting = false;
+      Serial.println("WiFi timeout (check SSID/PASS)");
+    }
+  }
+
+  // CO2 モード時は30秒ごとにセンサーデータ取得
+  if (effect_idx == 4 && WiFi.status() == WL_CONNECTED) {
+    if (millis() - last_fetch_ms > 30000) {
+      bool ok = fetch_sensor_data();
+      last_fetch_ms = millis();
+      if (ok) update_display();
+    }
   }
 
   render_effect();
